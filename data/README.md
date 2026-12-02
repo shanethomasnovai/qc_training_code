@@ -1,91 +1,69 @@
-# Dataset preparation and handover
+# Data setup
 
-For normal training, edit [samples/config.yaml](samples/config.yaml). Its
-`local_root` points to your local `images/`, `labels/`, `datasets/` and `models/`
-folders. You do not rebuild the datasets for every training run.
+Set `local_root` in [config.yaml](samples/config.yaml). Required files:
 
-## What the generator does
+```text
+<local_root>/
+  images/                       Original PNGs
+  labels/
+    ganaav_labels.csv
+    ratings.xlsx                Individual ratings on the Grades sheet
+  datasets/
+    patient_split.csv           Active patient assignments
+```
 
-[tools/generate_datasets.py](tools/generate_datasets.py) follows four steps:
+The cohort comes from Ganaav's listing. Eight additional Shane-only VISUS images
+are excluded. Training reads working data here; `data/datasets/` holds Explorer
+copies for inspection.
 
-1. Read the recipe in [tools/datasets.yaml](tools/datasets.yaml).
-2. Check the three source files against their recorded SHA-256 hashes.
-3. Join the reviewed ratings to the saved split by the complete image ID.
-4. Write five label workbooks and one `manifest.json` describing their sources.
+## Label workbooks
 
-The split CSV supplies image identity and patient assignments. Ganaav's CSV and
-the reviewed ratings workbook supply the grades. Grades carried in the split CSV
-are ignored; Shane's grades come only from the current reviewed workbook.
+```powershell
+python -m data.tools.generate_datasets
+```
 
-The generator never makes a new patient split. Missing files, changed source
-hashes, invalid grades, duplicate images and patient overlap between splits cause
-an error. Only unmatched image IDs explicitly listed in the recipe are allowed.
+This creates five workbooks and `manifest.json` in `local_root/datasets/` without
+changing the split:
 
-## Output files
-
-Each workbook has one `labels` sheet and starts with `image_filename`.
-
-| Workbook | Remaining columns / rule |
+| Workbook | Labels |
 |---|---|
-| `ganaav_labels.xlsx` | `label`: Ganaav's integer grade |
-| `shane_labels.xlsx` | `label`: Shane's integer grade |
-| `shane_ganaav_average_labels.xlsx` | `label`: exact mean of Ganaav and Shane; both required |
-| `shane_ganaav_average_rounded_labels.xlsx` | `label`: that mean rounded **up**, using ceiling |
-| `multigrader_labels.xlsx` | One column per grader; missing ratings stay blank |
+| `ganaav_labels.xlsx` | Ganaav |
+| `shane_labels.xlsx` | Shane |
+| `shane_ganaav_average_labels.xlsx` | Exact pair mean |
+| `shane_ganaav_average_rounded_labels.xlsx` | Pair mean rounded up |
+| `multigrader_labels.xlsx` | Available individual ratings |
 
-The manifest records source hashes, grader names, label rules and workbook
-hashes. Images remain in their original folder.
-
-## Check or rebuild
-
-Run these commands from the project root. Verify the datasets under your
-configured `local_root` without changing them:
+Existing builds are not overwritten. Verify one, or build changed ratings into
+a new directory:
 
 ```powershell
-.\.venv\Scripts\python.exe -m data.tools.generate_datasets --config data/samples/config.yaml --verify-existing
+python -m data.tools.generate_datasets --verify-existing
+python -m data.tools.generate_datasets --output-dir "<new_dataset_folder>"
 ```
 
-Rebuild into a **new** folder, replacing the example output path as needed:
+Keep rebuilt workbooks and metadata together. Target encoding happens during
+loading; missing ratings contribute no vote.
+
+## Patient split
+
+Current split: **457 training / 102 validation / 102 test images** from
+**71 / 16 / 20 patients**. Eyes and visits stay with their patient. Test is fixed,
+including all 26 cohort VISUS images; every project appears in test.
 
 ```powershell
-.\.venv\Scripts\python.exe -m data.tools.generate_datasets --config data/samples/config.yaml --output-dir C:/Users/Shane/Desktop/qc_data/rebuilt_datasets
+python -m data.tools.generate_patient_splits --seed 42
 ```
 
-The normal training config supplies `local_root` and the profile name. The build
-recipe still supplies the approved source hashes and unmatched-image exceptions.
-Existing output folders are never overwritten. For a deliberately updated ratings
-source, review its changes and update its hash in `tools/datasets.yaml` before
-building a new version. Preserve the original split CSV.
+This previews the split. Seed 42 reproduces draw 81 using project/grade coverage
+constraints, without model scores. The existing test assignments are required.
+Add `--write` only to replace training/validation assignments; it updates both
+the working CSV and Explorer copy. Changed membership requires fresh training.
+Reference grades in the split CSV are for inspection; source labels supply targets.
 
-## Supporting code
-
-- [labels.py](labels.py): shared validation, target encoding and workbook loading.
-  Training derives ordinal probabilities, vote distributions or exact means here.
-- [tools/generate_baseline_split.py](tools/generate_baseline_split.py): optional
-  baseline/non-baseline selections, separate from the train/validation/test split.
-- [Historical rerun code](../auto_qc/CNN/rerun.py): the older queue's eight-workbook
-  builder, separate from the normal five-table generator.
-
-Older data and review records remain under `model_dir/dataset_support/legacy_data/`.
-# Experiment log
-
-Each completed local training run updates `qc_data/experiment_log.xlsx` automatically.
-The workbook has one filterable row per run, with its UTC run date, architecture,
-head, dataset, hyperparameters, training history summary and validation metrics.
-Binary-head and grade-derived binary results have separate columns. Missing older
-values stay blank. Historical implementations and diagnostic runs are labelled;
-their results may use different datasets or evaluation rules. The `Notes` column
-is preserved when rows are refreshed.
-
-To import previous runs or refresh the log after closing it in Excel:
+Optional baseline/non-baseline training selections:
 
 ```powershell
-python -m auto_qc.CNN.experiment_log --local-root C:/Users/Shane/Desktop/qc_data
+python -m data.tools.generate_baseline_split
 ```
 
-This scans the local `models` folder and the original project `runs` and `model_dir`
-folders, excluding support copies. Existing rows are updated without duplication.
-Keep Excel closed while training finishes so the log can be saved. If Excel locks
-the workbook, the model output is still saved and the refresh command recovers
-the missing entry. The workbook lives outside the seven-file run folders.
-
+These lists leave validation/test and the training config unchanged.

@@ -1,31 +1,33 @@
-
-local_root: "C:/Users/Shane/Desktop/qc_data"
+local_root: "C:/Users/Shane/Box/11. Image QC/qc-model-handover"
 experiment_name: iqanet4_or_soft_binary_lambda1_seed42
 
+# Matching choices: head / target / loss.name
+# or_soft_binary / ordinal / joint_bce
+# or_soft        / ordinal / ordinal_bce
+# coral          / ordinal / ordinal_bce
+# five_logits    / soft_categorical / soft_ce
+# five_logits    / exact_mean / continuous_cdw_ce
+# five_logits    / hard_ganaav, hard_shane or ceiling_mean / hard_ce
 model:
-  backbone: iqanet4  # iqanet: 2 conv layers / iqanet4: 4 conv layers / resnet18
-  pretrained: false  # Set true for ImageNet-pretrained ResNet-18; false for IQAnet
-  # or_soft / coral: ordinal target, ordinal_bce loss (one ordinal head)
-  # or_soft_binary: ordinal target, joint_bce loss (ordinal + binary heads)
-  # five_logits: hard_ce, soft_ce or continuous_cdw_ce, depending on target below
+  backbone: iqanet4  # iqanet (2 conv layers), iqanet4 (4), resnet18
+  pretrained: false  # true uses ImageNet weights; resnet18 only.
   head: or_soft_binary
   dropout_p: 0.5
-  # IQAnet only, optional: batch_normalization: false
 
 data:
-  dataset: reviewed_v2/multigrader_labels.xlsx 
+  dataset: multigrader_labels.xlsx  # Choose the label workbook for your target.
   target: ordinal
-  input_mode: patches  # patches: nine 256px crops; whole_image: resize once to 256x256
+  input_mode: patches  # patches (nine crops) or whole_image (one resized image)
 
 training:
   seed: 42
   epochs: 100
-  batch_size: 16  # Inputs per batch: patches or whole images
-  patience: 10
-  device: auto
+  batch_size: 16
+  patience: 10  # Stop after this many epochs without validation improvement.
+  device: auto  # auto, cpu or cuda
 
 optimizer:
-  name: AdamW
+  name: AdamW  # AdamW or SGD
   lr: 0.0001
   weight_decay: 0.05
 
@@ -33,21 +35,17 @@ scheduler:
   enabled: true
   mode: min
   factor: 0.5
-  patience: 2
+  patience: 2  # Wait before reducing the learning rate.
   min_lr: 0.00001
   threshold: 0.001
 
 loss:
-  # ordinal_bce: head or_soft or coral; target ordinal
-  # joint_bce: head or_soft_binary; target ordinal; optional binary_loss_weight: 1.0
-  # hard_ce: head five_logits; target hard_ganaav, hard_shane or ceiling_mean
-  # soft_ce: head five_logits; target soft_categorical
-  # continuous_cdw_ce: head five_logits; target exact_mean; optional alpha: 1.0
   name: joint_bce
-  binary_loss_weight: 1.0
-  # ordinal and CDW-CE losses require mode: none
+  binary_loss_weight: 1.0  # Lambda: ordinal loss + lambda * binary loss.
+  # Remove binary_loss_weight when using a loss other than joint_bce.
   class_weights:
-    mode: none
+    mode: none  # none, inverse_frequency (hard_ce) or explicit (hard_ce/soft_ce)
+    # For explicit, add values: [1, 1, 1, 1, 1] in grade order 1-5.
 
 evaluation:
-  enable_test: false
+  enable_test: false  # Keep false during model selection.

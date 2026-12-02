@@ -1,14 +1,13 @@
-"""Read editable training settings and save resolved experiment configurations."""
+"""Resolve training settings internally and save only input-shaped user YAML."""
 import copy
 import io
 import math
 import re
-import tomllib
 from pathlib import Path
 
 from data.tools import local_paths, require_file, root_input, SOURCE_FILENAMES
 from data.labels import KINDS, canonical_graders, load_workbook
-from .utils import ROOT, read_config, sha256
+from .utils import ROOT, read_config
 
 MODEL_DEFAULTS = {'ker_size': 5, 'n_kers': 64, 'n1_nodes': 600, 'n2_nodes': 400,
                   'num_grades': 5, 'batch_normalization': False, 'output_sigmoid': False,
@@ -21,6 +20,7 @@ TRAINING_DEFAULTS = {'seed': 42, 'epochs': 100, 'batch_size': 16, 'patience': 10
 
 
 def preprocessing_settings(input_mode='patches'):
+    """Return the supported preprocessing contract for patches or whole images."""
     if input_mode not in ('patches', 'whole_image'):
         raise ValueError('data.input_mode must be patches or whole_image')
     settings = {'resize': [768, 768], 'grayscale_channels': 1, 'patch_size': 256,
@@ -44,12 +44,15 @@ def _positive(value, name, allow_zero=False):
 
 
 def load_training_config(path, overrides=None):
+    """Validate editable settings and resolve the configuration consumed by training.
+
+    Read the dataset to determine eligible image IDs and selected grader targets.
+    Reject incompatible heads, targets, losses and unsupported settings. Return
+    an internal config with resolved paths; do not create outputs or train a model.
+    Preserve the input YAML separately so saved user configs stay human readable.
+    """
     path = Path(path).resolve()
-    if path.suffix.lower() == '.toml':
-        with path.open('rb') as handle:
-            settings = tomllib.load(handle)
-    else:
-        settings = read_config(path)
+    settings = read_config(path)
     if isinstance(settings, dict) and settings.get('schema') == 'autoqc_cnn_config_v1':
         if 'local_root' in settings and settings.get('dataset', {}).get('image_directory') != settings.get('effective_paths', {}).get('images'):
             raise ValueError('Resolved local_root config has conflicting image_directory')
@@ -184,7 +187,7 @@ def load_training_config(path, overrides=None):
         raise ValueError('evaluation.enable_test must be boolean')
     config = {
         'schema': 'autoqc_cnn_config_v1', 'experiment_id': name, 'status': 'ready',
-        'dataset': {'path': str(dataset), 'sha256': sha256(dataset),
+        'dataset': {'path': str(dataset),
                     'target_kind': metadata['target_kind'], 'graders': metadata['graders'],
                     'image_directory': image_directory},
         'model': model, 'loss': loss, 'training': training,
@@ -204,15 +207,15 @@ def load_training_config(path, overrides=None):
                                      'dataset_manifest': str(dataset.parent / SOURCE_FILENAMES['manifest'])}
     if model['head'] == 'frozen_binary':
         source = model.get('source')
-        if not source or not {'checkpoint', 'sha256', 'architecture'}.issubset(source):
-            raise ValueError('frozen_binary needs model.source with checkpoint, sha256 and architecture')
+        if not source or not {'checkpoint', 'architecture'}.issubset(source):
+            raise ValueError('frozen_binary needs model.source with checkpoint and architecture')
         source = copy.deepcopy(source)
         source_path = Path(source['checkpoint'])
         if root is not None and not source_path.is_absolute():
             source_path = Path(paths['models']) / source_path
         source['checkpoint'] = str(require_file(source_path, 'frozen source checkpoint'))
-        if sha256(source_path) != source['sha256'] or source['architecture'].get('head') != 'or_soft':
-            raise ValueError('Frozen source hash or architecture mismatch')
+        if source['architecture'].get('head') != 'or_soft':
+            raise ValueError('Frozen source architecture mismatch')
         config['model']['source'] = source
     _apply_overrides(config, overrides)
     if root is not None:
@@ -232,6 +235,7 @@ def load_training_config(path, overrides=None):
 
 
 def _apply_overrides(config, overrides):
+    """Apply non-null CLI overrides in place and validate training values."""
     overrides = {key: value for key, value in (overrides or {}).items() if value is not None}
     _keys(overrides, {*TRAINING_DEFAULTS, 'learning_rate'}, 'command-line overrides')
     for key, value in overrides.items():
@@ -252,6 +256,7 @@ def _apply_overrides(config, overrides):
 
 
 def model_config_name(config):
+    """Return the readable YAML filename for the configured backbone and head."""
     prefix = 'resnet18_' if config['model'].get('backbone') == 'resnet18' else ''
     if config['model'].get('backbone') == 'iqanet4':
         prefix = 'iqanet4_'
@@ -259,17 +264,15 @@ def model_config_name(config):
 
 
 def checkpoint_settings(config):
-    """Keep model/evaluation settings, without provenance or duplicated image lists."""
+    """Keep settings and internal reproducibility details without duplicated image lists."""
     settings = {key: config[key] for key in ('experiment_id', 'model', 'loss', 'training', 'preprocessing', 'selection')}
-    for key in ('local_root', 'effective_paths'):
+    for key in ('local_root', 'effective_paths', 'code_version', 'effective_runtime'):
         if key in config:
             settings[key] = config[key]
     settings['dataset'] = {key: value for key, value in config['dataset'].items()
                            if key in ('target_kind', 'graders', 'profile', 'image_directory')}
     settings['evaluation'] = {key: config['evaluation'][key] for key in ('enable_test', 'subsets')}
     settings['cohort'] = {key: value for key, value in config['cohort'].items() if key == 'matched_sampling'}
-    if config.get('historical', {}).get('run'):
-        settings['historical'] = {'run': config['historical']['run']}
     return settings
 
 
@@ -303,7 +306,12 @@ def validate_editable_output(settings):
 
 
 def editable_settings(config):
-    """Recover the input-shaped settings for older expanded run configs."""
+    """Recover input-shaped settings from an expanded internal configuration.
+
+    Return only the editable sections, retaining architecture and loss choices.
+    This supports older saved runs without exposing cohort lists or runtime
+    metadata in the model-named YAML.
+    """
     training = config['training']
     dataset = Path(config['dataset']['path'])
     settings = {
@@ -340,7 +348,12 @@ def editable_settings(config):
 
 
 def load_run_config(run_dir, checkpoint=None):
-    """Read checkpoint settings, with compatibility for older saved runs."""
+    """Recover evaluation settings and saved cohort IDs for a trained run.
+
+    Prefer an existing resolved config when present. Otherwise use checkpoint
+    settings and reconstruct eligibility lists from the saved dataset snapshot,
+    so evaluation does not silently adopt the current patient split.
+    """
     import copy
     import pandas as pd
     import torch

@@ -3,11 +3,6 @@
     "**/__pycache__": true,
     "**/.pytest_cache": true,
     ".venv": true,
-    "data": false,
-    "images": true,
-    "prepared": true,
-    "prepared_visus_nhp": true,
-    "runs": true,
-    "model_dir": false
+    "data": false
   }
 }

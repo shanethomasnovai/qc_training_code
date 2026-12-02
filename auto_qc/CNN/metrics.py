@@ -1,5 +1,3 @@
-from data.labels import generate_targets
-
 """Evaluation only: grades 1-2 acceptable, grades 3-5 unacceptable (positive).
 
 Binary references use available individual votes. Ties are assumed acceptable;
@@ -8,14 +6,26 @@ this evaluation convention is not adjudicated ground truth. Every image counts o
 import numpy as np
 import pandas as pd
 
+from data.labels import generate_targets
+
+BINARY_REFERENCE_POLICY = ('Majority of available individual binary grader votes; '
+                           'ties are assumed acceptable (lower-grade boundary policy). '
+                           'This is an evaluation convention, not adjudicated ground truth.')
 
 def validate_threshold(threshold):
+    """Return a finite probability threshold in [0, 1], or raise ValueError."""
     if not np.isfinite(threshold) or not 0 <= threshold <= 1:
         raise ValueError('Binary threshold must be finite and between 0 and 1')
     return float(threshold)
 
 
 def _scores(reference, predicted):
+    """Return binary counts and scores with unacceptable as the positive class.
+
+    reference and predicted are aligned boolean arrays. f1 scores unacceptable
+    images; macro_f1 averages both class F1 scores. Undefined ratios are None
+    with an accompanying reason, rather than a misleading numeric value.
+    """
     tp = int((reference & predicted).sum())
     tn = int((~reference & ~predicted).sum())
     fp = int((~reference & predicted).sum())
@@ -31,6 +41,10 @@ def _scores(reference, predicted):
     ratio('specificity', tn, tn + fp, 'No reference acceptable images')
     ratio('precision', tp, tp + fp, 'No predicted unacceptable images')
     ratio('f1', 2 * tp, 2 * tp + fp + fn, 'No reference or predicted unacceptable images')
+    ratio('acceptable_f1', 2 * tn, 2 * tn + fp + fn, 'No reference or predicted acceptable images')
+    result['macro_f1'] = ((result['f1'] + result['acceptable_f1']) / 2
+                          if result['f1'] is not None and result['acceptable_f1'] is not None else None)
+    reasons['macro_f1'] = None if result['macro_f1'] is not None else 'Both class F1 scores are required'
     defined = result['sensitivity'] is not None and result['specificity'] is not None
     result['balanced_accuracy'] = (result['sensitivity'] + result['specificity']) / 2 if defined else None
     reasons['balanced_accuracy'] = None if defined else 'Both reference classes are required'
@@ -39,7 +53,13 @@ def _scores(reference, predicted):
 
 
 def calculate_binary_metrics(votes, probabilities, threshold=0.5):
-    """Consume validated integer five-grade votes and whole-image probabilities."""
+    """Score summed grade probabilities against binary grader-vote references.
+
+    votes contains integer counts with shape [images, 5]; probabilities has the
+    same shape and unit row sums. Grades 3-5 define unacceptable. Reference vote
+    ties count as acceptable; a prediction at the threshold is unacceptable.
+    Return summary metrics and image-level reference/decision details.
+    """
     threshold = validate_threshold(threshold)
     votes, probabilities = np.asarray(votes), np.asarray(probabilities, dtype=float)
     if (votes.ndim != 2 or votes.shape[1] != 5 or not len(votes)
@@ -64,7 +84,7 @@ def calculate_binary_metrics(votes, probabilities, threshold=0.5):
         'decision_threshold': threshold, 'positive_class': 'unacceptable',
         'acceptable_grades': [1, 2], 'unacceptable_grades': [3, 4, 5],
         'reference_tie_count': int(tied.sum()), 'reference_tie_percentage': float(tied.mean() * 100),
-        'reference_convention': 'Majority of available individual binary grader votes; ties are assumed acceptable. This is an evaluation convention, not adjudicated ground truth.',
+        'reference_convention': BINARY_REFERENCE_POLICY,
         'prediction_rule': 'sum of whole-image probabilities for grades 3-5 >= decision_threshold',
         'aggregation': 'equal weight per image; missing ratings ignored',
         'unique_majority': _scores(reference[~tied], predicted[~tied]),
@@ -85,7 +105,12 @@ def calculate_binary_metrics(votes, probabilities, threshold=0.5):
 
 
 def calculate_binary_methods(votes, probabilities, threshold=0.5):
-    """Score two decision rules against identical votes; preserve legacy sum fields."""
+    """Compare summed-probability and grade-argmax binary decisions.
+
+    Return both metric dictionaries, their disagreement summary and image-level
+    details. Both methods use identical grader-vote references; argmax ties
+    select the lower grade and do not use the binary threshold.
+    """
     summed, details = calculate_binary_metrics(votes, probabilities, threshold)
     summed['method'] = 'summed_probability'
     predicted_grade = np.asarray(probabilities).argmax(axis=1) + 1
@@ -113,12 +138,13 @@ def calculate_binary_methods(votes, probabilities, threshold=0.5):
     return summed, grade, agreement, details
 
 
-
-
-
-
 def calculate_binary_head_metrics(votes, probabilities, threshold=.5):
-    """Separate binary probabilities; hard references keep the existing vote policy."""
+    """Score one dedicated binary-head probability per image against grader votes.
+
+    Accept integer [images, 5] vote counts and a probability vector. Use the
+    same acceptable-reference tie policy as the ordinal-derived binary score;
+    return metrics and a DataFrame of image decisions.
+    """
     threshold = validate_threshold(threshold)
     votes, probabilities = np.asarray(votes), np.asarray(probabilities, dtype=float)
     if (votes.ndim != 2 or votes.shape[1] != 5 or len(votes) == 0 or probabilities.shape != (len(votes),)
@@ -133,7 +159,7 @@ def calculate_binary_head_metrics(votes, probabilities, threshold=.5):
     scores.update({'method': 'dedicated_binary_head', 'decision_threshold': threshold,
                    'positive_class': 'unacceptable', 'acceptable_grades': [1, 2], 'unacceptable_grades': [3, 4, 5],
                    'reference_tie_count': int(tied.sum()), 'reference_tie_percentage': float(tied.mean()*100),
-                   'reference_convention': 'Majority of available individual binary votes; tied references assumed acceptable',
+                   'reference_convention': BINARY_REFERENCE_POLICY,
                    'prediction_rule': 'mean of patch sigmoid binary probabilities >= threshold; exact ties unacceptable',
                    'aggregation': 'equal weight per image; missing ratings ignored',
                    'unique_majority': _scores(reference[~tied], predicted[~tied])})
@@ -144,21 +170,16 @@ def calculate_binary_head_metrics(votes, probabilities, threshold=.5):
     return scores, details
 
 
-
-
-
-
-
-"""Image-level agreement with observed grader distributions, without class weights."""
-import numpy as np
-import pandas as pd
-
-
-PROBABILITY_COLUMNS = [f'probability_grade_{grade}' for grade in range(1, 6)]
 TARGET_COLUMNS = [f'target_grade_{grade}' for grade in range(1, 6)]
 
 
 def calculate_distribution_metrics(targets, probabilities):
+    """Compare soft five-grade targets with predicted grade distributions.
+
+    Require matching [images, 5] arrays with unit row sums. Return mean
+    Wasserstein-1 distance and soft cross-entropy, plus their per-image values.
+    Each image has equal weight; these evaluation measures apply no class weights.
+    """
     targets, probabilities = np.asarray(targets, dtype=float), np.asarray(probabilities, dtype=float)
     if targets.ndim != 2 or targets.shape[1] != 5 or targets.shape[0] == 0 or targets.shape != probabilities.shape:
         raise ValueError('Expected matching, nonempty [images, 5] distributions')
@@ -191,7 +212,12 @@ def calculate_distribution_metrics(targets, probabilities):
     return metrics, per_image
 
 def calculate_validation_metrics(reference, predicted):
-    """Zero undefined P/R/F1 explicitly; undefined kappa becomes JSON null."""
+    """Score aligned reference and predicted integer grades from 1 to 5.
+
+    Return summary metrics, per-grade scores and a confusion DataFrame with
+    reference grades on rows. Undefined precision/recall/F1 values are zero
+    with explicit flags; undefined quadratic weighted kappa is None.
+    """
     reference, predicted = np.asarray(reference), np.asarray(predicted)
     if reference.size == 0 or reference.shape != predicted.shape:
         raise ValueError('Expected matching, nonempty grade arrays')
@@ -230,6 +256,14 @@ def calculate_validation_metrics(reference, predicted):
 
 
 def calculate_combined_metrics(reference, probabilities, grader_columns, binary_threshold=0.5, binary_head_probabilities=None):
+    """Build distribution, five-grade and binary scores from original ratings.
+
+    reference is an image table; probabilities is its aligned [images, 5] array.
+    Recompute vote fractions using grader_columns and reject inconsistent soft
+    targets. Modal-grade ties favour the lower grade; binary ties are acceptable.
+    Optionally score a separate binary-head probability vector. Return a metric
+    dictionary and aligned image-level details without selecting a threshold.
+    """
     rated = generate_targets(reference.reset_index(drop=True), 'soft_categorical', grader_columns)
     if not rated.eligible.all():
         raise ValueError('Combined metrics require at least one selected rating per image')
@@ -275,6 +309,5 @@ def calculate_combined_metrics(reference, probabilities, grader_columns, binary_
         for column in dedicated_details:
             details[column] = dedicated_details[column].to_numpy()
     return metrics, details
-
 
 

@@ -1,0 +1,47 @@
+# Selected reference run: joint IQAnet, lambda 2, seed 42.
+# Validation-selected binary threshold: 0.594; apply separately during evaluation.
+# Training uses the active patient split in local_root/datasets/patient_split.csv.
+local_root: "C:/Users/Shane/Box/11. Image QC/qc-model-handover"
+experiment_name: iqanet_joint_lambda2_seed42
+
+model:
+  backbone: iqanet
+  pretrained: false
+  head: or_soft_binary  # Ordinal head plus a dedicated binary head.
+  dropout_p: 0.5
+  batch_normalization: false
+
+data:
+  dataset: multigrader_labels.xlsx
+  target: ordinal
+  input_mode: patches  # Nine 256px crops per image.
+
+training:
+  seed: 42
+  epochs: 100
+  batch_size: 16
+  patience: 10
+  device: auto
+
+optimizer:
+  name: AdamW
+  lr: 0.0001
+  weight_decay: 0.05
+
+scheduler:
+  enabled: true
+  name: ReduceLROnPlateau
+  mode: min
+  factor: 0.5
+  patience: 2
+  min_lr: 0.00001
+  threshold: 0.001
+
+loss:
+  name: joint_bce
+  binary_loss_weight: 2.0  # Total loss = ordinal loss + 2 * binary loss.
+  class_weights:
+    mode: none
+
+evaluation:
+  enable_test: false

@@ -1,3 +1,4 @@
+"""IQAnet and ResNet backbones with categorical, ordinal and binary quality heads."""
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -22,18 +23,23 @@ class IQAnet(nn.Module):
         dropout_p: float = 0.5,
         conv_layers: int = 2
     ):
+        """Build a grayscale IQAnet with two or four convolutions and an output head.
+
+        Global max/min pooling keeps the dense feature size independent of input
+        resolution. Batch normalisation is applied only when enabled; dropout_p
+        controls dropout after each hidden dense layer.
+        """
         super(IQAnet, self).__init__()
         self.conv1 = nn.Conv2d(1, n_kers, ker_size, stride=3, padding=0)
-        self.bn1 = nn.BatchNorm2d(n_kers)  #   batch norm to original
+        self.bn1 = nn.BatchNorm2d(n_kers)  # Applied only when batch_normalization is enabled.
         
         self.conv2 = nn.Conv2d(n_kers, n_kers // 2, 3, stride=2, padding=0)
         self.bn2 = nn.BatchNorm2d(n_kers // 2)
 
         self.fc1 = nn.Linear(n_kers, n1_nodes)
         self.fc2 = nn.Linear(n1_nodes, n2_nodes)
-        # output for single-class or multiclass quality levels
         self.fc3_d = nn.Linear(n2_nodes, num_classes)
-        self.dropout = nn.Dropout(p=0.5)
+        self.dropout = nn.Dropout(p=dropout_p)
 
         self.output_sigmoid = output_sigmoid
         self.sigmoid = nn.Sigmoid()
@@ -54,9 +60,14 @@ class IQAnet(nn.Module):
                 self.bn4 = nn.BatchNorm2d(n_kers // 2)
 
     def forward_features(self, x):
+        """Return shared dense features after convolution and global max/min pooling.
+
+        Flatten leading input dimensions into the batch. Pool spatial extrema
+        before the dense layers so patches and resized whole images use the same
+        feature interface; dropout follows the module's training/evaluation mode.
+        """
         x = x.view(-1, x.size(-3), x.size(-2), x.size(-1))
 
-        # convolve
         h = self.conv1(x)
         if self.batch_normalization:
             h = self.bn1(h)
@@ -77,13 +88,12 @@ class IQAnet(nn.Module):
                 h = self.bn4(h)
             h = F.relu(h)
 
-        # pool pos & neg
+        # Concatenate spatial maxima and minima to retain both feature extrema.
         h1 = F.max_pool2d(h, (h.size(-2), h.size(-1)))
         h2 = -F.max_pool2d(-h, (h.size(-2), h.size(-1)))
         h = torch.cat((h1, h2), 1)
         h = h.squeeze(3).squeeze(2)
 
-        # fully connected
         h = F.relu(self.fc1(h))
         if self.dropout_p > 0:
             h = self.dropout(h)
@@ -94,8 +104,8 @@ class IQAnet(nn.Module):
         return h
 
     def forward(self, x):
+        """Return output-head logits, or sigmoid values if explicitly configured."""
         h = self.forward_features(x)
-        # classify
         d = self.fc3_d(h)
         if self.output_sigmoid:
             d = self.sigmoid(d)
@@ -111,12 +121,14 @@ class OrderedCoralHead(nn.Module):
         self.raw_gaps = nn.Parameter(torch.full((3,), float(torch.log(torch.expm1(torch.tensor(.25))))))
 
     def forward(self, features):
+        """Return four cumulative logits with descending softplus-constrained biases."""
         biases = torch.cat((self.first_bias.reshape(1), self.first_bias - F.softplus(self.raw_gaps).cumsum(0)))
         return self.score(features) + biases
 
 
 class OrdinalIQAnet(IQAnet):
     def __init__(self, head='or_soft', **kwargs):
+        """Replace the categorical head with ordinal logits and an optional binary head."""
         super().__init__(num_classes=5, **kwargs)
         if head not in ('or_soft', 'coral', 'or_soft_binary'):
             raise ValueError(f'Unknown ordinal head: {head}')
@@ -128,6 +140,7 @@ class OrdinalIQAnet(IQAnet):
                 self.binary_head = nn.Linear(self.fc2.out_features, 1)
 
     def forward(self, x):
+        """Return four ordinal logits and, for joint models, a binary logit vector."""
         features = self.forward_features(x)
         ordinal = self.fc3_d(features)
         return (ordinal, self.binary_head(features).squeeze(1)) if self.head == 'or_soft_binary' else ordinal
@@ -143,6 +156,7 @@ class FrozenBinaryIQAnet(nn.Module):
         self.train(False)
 
     def train(self, mode=True):
+        """Change binary-head mode while keeping the frozen source in evaluation mode."""
         super().train(mode)
         self.source.eval()
         return self
@@ -162,6 +176,7 @@ class ResNet18Quality(nn.Module):
     normalization inside the model so training and evaluation use the same input.
     """
     def __init__(self, head, dropout_p=.5, pretrained=True):
+        """Build ResNet-18 features and quality heads with optional ImageNet weights."""
         super().__init__()
         from torchvision.models import ResNet18_Weights, resnet18
         weights = ResNet18_Weights.IMAGENET1K_V1 if pretrained else None
@@ -186,6 +201,13 @@ class ResNet18Quality(nn.Module):
 
 
 def make_model(settings, seed=42, load_source=True):
+    """Construct the configured backbone and head without fitting it.
+
+    load_source controls loading external source or ImageNet weights; disable
+    it when restoring a complete checkpoint to avoid external dependencies.
+    seed initialises a frozen binary head; callers seed fresh training globally.
+    Return an nn.Module with raw logits for the selected loss.
+    """
     settings = dict(settings)
     head = settings.pop('head')
     if settings.pop('num_grades', 5) != 5:
@@ -210,9 +232,6 @@ def make_model(settings, seed=42, load_source=True):
             raise ValueError('Frozen binary requires an explicit single-head OR-Soft source')
         model = make_model(source['architecture'], seed)
         if load_source:
-            from .utils import sha256
-            if sha256(source['checkpoint']) != source['sha256']:
-                raise ValueError('Frozen source checkpoint hash mismatch')
             state = torch.load(source['checkpoint'], map_location='cpu', weights_only=True)
             model.load_state_dict(state.get('model_state', state), strict=True)
         return FrozenBinaryIQAnet(model, seed)

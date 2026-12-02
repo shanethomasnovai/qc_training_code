@@ -7,7 +7,6 @@ from pathlib import Path
 import shutil
 import tempfile
 import traceback
-import uuid
 
 import numpy as np
 import pandas as pd
@@ -15,12 +14,12 @@ import torch
 from torch.utils.data import DataLoader
 
 from .dataset import ImagePatchDataset
-from .configuration import checkpoint_settings, editable_yaml, load_training_config, model_config_name, preprocessing_settings, write_model_config
+from .configuration import checkpoint_settings, editable_yaml, load_run_config, load_training_config, model_config_name, preprocessing_settings, write_model_config
 from data.labels import load_workbook, save_workbook, validate_records
 from .losses import loss_components
 from .model import make_model
 from .testing import evaluate
-from .utils import ROOT, class_weights, code_version, fingerprint, load_checkpoint, seed_everything, sha256, source_files, state_copy, write_json
+from .utils import ROOT, class_weights, code_version, load_checkpoint, seed_everything, source_files, state_copy, states_equal, write_json
 
 PATHS = {'hard_ganaav': ('five_logits', 'hard_ce'), 'hard_shane': ('five_logits', 'hard_ce'),
          'ceiling_mean': ('five_logits', 'hard_ce'), 'exact_mean': ('five_logits', 'continuous_cdw_ce'),
@@ -28,11 +27,17 @@ PATHS = {'hard_ganaav': ('five_logits', 'hard_ce'), 'hard_shane': ('five_logits'
 
 
 def preflight(config):
+    """Validate the dataset, target encoding and permitted train/evaluation cohorts.
+
+    Return the loaded frame with eligibility flags and its metadata. Reject
+    incompatible losses, patient leakage, missing images or changed preprocessing.
+    Frozen sources must match the current split, labels and preprocessing.
+    Test rows are enabled only when the config explicitly permits them; no model
+    is fitted and no run directory is created here.
+    """
     if config.get('status') != 'ready':
         raise ValueError(f'Configuration is blocked: {config.get("blocked_reasons")}')
     dataset = ROOT / config['dataset']['path']
-    if sha256(dataset) != config['dataset']['sha256']:
-        raise ValueError('Configured workbook hash mismatch')
     frame, metadata = load_workbook(dataset, check_files=False,
                                     target_kind=config['dataset']['target_kind'], graders=config['dataset']['graders'],
                                     **({'local_root': config['local_root']} if 'local_root' in config else {}))
@@ -67,16 +72,58 @@ def preflight(config):
     if len(evaluation_ids) != len(set(evaluation_ids)) or not set(evaluation_ids).issubset(frame.loc[frame.split.eq('validation'), 'image_id']):
         raise ValueError('Evaluation IDs must be unique saved validation IDs')
     frame['evaluation_eligible'] = frame.image_id.isin(evaluation_ids) & frame.eligible
-    # Test remains metadata only unless explicitly enabled by a separate invocation.
+    # Test rows stay ineligible unless evaluation.enable_test is explicitly set.
     frame.loc[frame.split.eq('test'), 'evaluation_eligible'] = bool(config['evaluation']['enable_test']) & frame.loc[frame.split.eq('test'), 'eligible']
     validate_records(frame, True)
     preprocessing = config['preprocessing']
     if preprocessing != preprocessing_settings(preprocessing.get('input_mode', 'patches')):
         raise ValueError('Unsupported preprocessing; refusing an implicit experimental change')
+    if config['model']['head'] == 'frozen_binary':
+        validate_frozen_source(config, frame)
     return frame, metadata
 
 
+def validate_frozen_source(config, frame):
+    """Reject a frozen source trained with different data or preprocessing.
+
+    Read the source checkpoint and saved dataset without fitting a model.
+    Require identical image/patient assignments, selected ratings and training
+    eligibility, so an older source cannot introduce patient leakage.
+    """
+    source = config['model']['source']
+    path = Path(source['checkpoint'])
+    saved = torch.load(path, map_location='cpu', weights_only=True)
+    if saved.get('architecture') != source['architecture']:
+        raise ValueError('Frozen source architecture differs from its checkpoint')
+    previous = load_run_config(path.parent, saved)
+    if previous['preprocessing'] != config['preprocessing']:
+        raise ValueError('Frozen source preprocessing differs from the current run')
+    if previous['dataset']['graders'] != config['dataset']['graders']:
+        raise ValueError('Frozen source graders differ from the current run')
+    with tempfile.TemporaryDirectory(prefix='autoqc-source-check-') as directory:
+        snapshot = path.parent / 'dataset.xlsx'
+        if 'dataset_snapshot' in saved:
+            snapshot = Path(directory) / 'dataset.xlsx'
+            snapshot.write_bytes(saved['dataset_snapshot'])
+        records, _ = load_workbook(snapshot)
+    fields = ['patient_id', 'split', *config['dataset']['graders'],
+              'training_eligible', 'monitor_eligible', 'eligible']
+    try:
+        pd.testing.assert_frame_equal(
+            records.set_index('image_id')[fields].sort_index(),
+            frame.set_index('image_id')[fields].sort_index(), check_dtype=False)
+    except (AssertionError, KeyError) as error:
+        raise ValueError('Frozen source split or ratings differ from the current run') from error
+
+
 def epoch_pass(model, loader, optimizer, loss, weights, device, reduction):
+    """Run one training or validation pass and return three averaged losses.
+
+    The loader yields patches or resized whole images. Supplying an optimizer
+    updates model parameters; None disables gradients for validation. Return
+    primary, binary and total losses, preserving the global target-weight
+    normalisation required by weighted hard cross-entropy.
+    """
     training = optimizer is not None
     model.train(training)
     totals = np.zeros(3)
@@ -110,7 +157,11 @@ def epoch_pass(model, loader, optimizer, loss, weights, device, reduction):
 
 
 def history_figure(history, path, config=None, selected_epoch=None):
-    """Plot recorded epoch losses without smoothing or changing their values."""
+    """Save epoch-loss curves and optionally mark the selected checkpoint.
+
+    Use recorded values without smoothing. Joint models show ordinal, binary
+    and total losses separately; write the PNG through a temporary file.
+    """
     from matplotlib.backends.backend_agg import FigureCanvasAgg
     from matplotlib.figure import Figure
     from matplotlib.ticker import MaxNLocator
@@ -153,6 +204,16 @@ def history_figure(history, path, config=None, selected_epoch=None):
 
 
 def train(config_path, output_root=None, smoke=False, check_only=False, overrides=None):
+    """Train a fresh configured model and return its new run directory.
+
+    Use output_root to override the model destination and overrides for CLI
+    training settings. check_only validates inputs without creating a run;
+    smoke performs a one-epoch diagnostic on two images per development split.
+    Save the best primary-validation-loss checkpoint, exact dataset and results,
+    verify checkpoint reload equality, and update the local Excel log. Test
+    scoring is optional and uses 0.5; operating-point selection is separate.
+    This function does not resume optimiser state from a partial run.
+    """
     config = copy.deepcopy(load_training_config(config_path, overrides))
     if 'local_root' in config:
         models = Path(config['effective_paths']['models'])
@@ -186,7 +247,7 @@ def train(config_path, output_root=None, smoke=False, check_only=False, override
         for key, flag in [('training', 'training_eligible'), ('monitor', 'monitor_eligible')]:
             config['cohort'][key+'_image_ids'] = frame.loc[frame[flag], 'image_id'].tolist()
         config['evaluation']['image_ids'] = frame.loc[frame.evaluation_eligible, 'image_id'].tolist()
-    name = f'{config["experiment_id"]}_{"smoke_" if smoke else ""}{datetime.now(timezone.utc):%Y%m%d_%H%M%S_%f}_{uuid.uuid4().hex[:8]}'
+    name = f'{config["experiment_id"]}_{"smoke_" if smoke else ""}{datetime.now(timezone.utc):%Y%m%d_%H%M%S}'
     run = models / name
     run.mkdir(parents=True, exist_ok=False)
     compact = 'local_root' in config
@@ -217,11 +278,9 @@ def train(config_path, output_root=None, smoke=False, check_only=False, override
             destination = support / 'source_code' / source.relative_to(ROOT)
             destination.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(source, destination)
-        config['dataset']['source_workbook_sha256'] = sha256(ROOT / config['dataset']['path'])
         save_workbook(snapshot, frame, metadata)
         # Ensure the exact saved records are the records training consumes.
         frame, metadata = load_workbook(snapshot, check_files=True)
-        config['dataset']['run_snapshot_sha256'] = sha256(snapshot)
         write_model_config(run, config)
         seed = config['training']['seed']
         seed_everything(seed)
@@ -241,7 +300,6 @@ def train(config_path, output_root=None, smoke=False, check_only=False, override
                    for part, flip, offset in [(train_frame, True, 0), (validation, False, 1)]]
         seed_everything(seed)
         model = make_model(config['model'], seed).to(device)
-        initial = fingerprint(model)
         parameters = [p for p in model.parameters() if p.requires_grad]
         options = dict(config['training']['optimizer_settings'])
         optimizer_name = config['training']['optimizer']
@@ -253,7 +311,9 @@ def train(config_path, output_root=None, smoke=False, check_only=False, override
             raise ValueError('Explicit supported optimiser required')
         scheduler_settings = config['training']['scheduler']
         scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(optimizer, **scheduler_settings['settings']) if scheduler_settings['enabled'] else None
-        config['effective_runtime'] = {'device': device, 'optimizer': optimizer.defaults, 'initial_model_sha256': initial,
+        config['effective_runtime'] = {'device': device, 'optimizer': optimizer.defaults,
+                                       'torch_num_threads': torch.get_num_threads(),
+                                       'torch_num_interop_threads': torch.get_num_interop_threads(),
                                        'class_weights': None if weights is None else weights.cpu().tolist(),
                                        'input_mode': input_mode,
                                        'batch_size_unit': 'images' if input_mode == 'whole_image' else 'patches',
@@ -272,8 +332,8 @@ def train(config_path, output_root=None, smoke=False, check_only=False, override
                     input_mode, device, len(train_frame), len(validation),
                     len(loaders[0].dataset), len(loaders[1].dataset))
         write_model_config(run, config)
-        frozen_initial = fingerprint(model.source) if hasattr(model, 'source') else None
-        status.update(status='running', initial_model_sha256=initial)
+        frozen_initial = state_copy(model.source) if hasattr(model, 'source') else None
+        status.update(status='running')
         write_json(support / 'run_status.json', status)
         best, best_epoch, stale, best_state = float('inf'), None, 0, None
         history = []
@@ -285,17 +345,17 @@ def train(config_path, output_root=None, smoke=False, check_only=False, override
                         for component, v in zip(('primary', 'binary', 'total'), values)})
             history.append(row)
             pd.DataFrame(history).to_csv(run / 'training_history.csv', index=False)
+            # Select by primary validation loss; binary thresholds are chosen later.
             selected = val_values[0]
             if selected < best:
                 best, best_epoch, stale, best_state = selected, epoch, 0, state_copy(model)
                 torch.save({'schema': 'autoqc_cnn_v1', 'architecture': config['model'], 'model_state': best_state,
                             'run_settings': checkpoint_settings(config),
                             'selected_epoch': epoch, 'selection_loss': selected, 'selection_rule': config['selection'],
-                            'dataset_sha256': sha256(snapshot),
                             **({'dataset_snapshot': snapshot.read_bytes()} if compact else {})}, run / 'checkpoint.pth')
             else:
                 stale += 1
-            if frozen_initial and (fingerprint(model.source) != frozen_initial or any(m.training for m in model.source.modules())):
+            if frozen_initial is not None and (not states_equal(state_copy(model.source), frozen_initial) or any(m.training for m in model.source.modules())):
                 raise RuntimeError('Frozen source changed or left evaluation mode')
             if scheduler:
                 scheduler.step(selected)
@@ -306,7 +366,7 @@ def train(config_path, output_root=None, smoke=False, check_only=False, override
                 break
         model.load_state_dict(best_state, strict=True)
         reloaded, _, _ = load_checkpoint(run, device)
-        if fingerprint(model) != fingerprint(reloaded):
+        if not states_equal(state_copy(model), state_copy(reloaded)):
             raise RuntimeError('Saved best checkpoint reload differs')
         model.eval()
         inputs = next(iter(loaders[1]))[0].to(device)
@@ -320,7 +380,12 @@ def train(config_path, output_root=None, smoke=False, check_only=False, override
         if len(predictions) != int((frame.evaluation_eligible & frame.split.eq('validation')).sum()):
             raise RuntimeError('Evaluation population changed')
         if config['evaluation']['enable_test']:
-            evaluate(reloaded, frame, config, support if compact else run, split='test', device=device)
+            test_output = Path(config['local_root']) / 'evaluations' / run.name if compact else run
+            if compact:
+                test_output.mkdir(parents=True, exist_ok=False)
+            evaluate(reloaded, frame, config, test_output, split='test', device=device,
+                     **({'compact': True} if compact else {}))
+            logger.info('Test evaluation saved: %s', test_output)
         history_figure(pd.DataFrame(history), run / 'training_history.png', config, best_epoch)
         config['effective_runtime'].update(epochs_completed=epoch, selected_epoch=best_epoch)
         write_model_config(run, config)
@@ -333,7 +398,7 @@ def train(config_path, output_root=None, smoke=False, check_only=False, override
         if any(not (run / name).is_file() for name in required):
             raise RuntimeError('Missing required output')
         status.update(status='completed', required_outputs_verified=True, validation_images=len(predictions),
-                      final_model_sha256=fingerprint(reloaded), test_evaluated=config['evaluation']['enable_test'],
+                      test_evaluated=config['evaluation']['enable_test'],
                       checkpoint_output_equality_verified=True)
         write_json(support / 'run_status.json', status)
         if compact:
@@ -349,17 +414,18 @@ def train(config_path, output_root=None, smoke=False, check_only=False, override
     except BaseException as error:
         status.update(status='failed', error=str(error), traceback=traceback.format_exc())
         write_json(support / 'run_status.json', status)
-        logger.exception('FAILED; diagnostic artifacts preserved')
+        logger.exception('FAILED; partial run outputs retained')
         raise
     finally:
         for handler in handlers:
             handler.close()
+            logger.removeHandler(handler)
         if scratch:
             scratch.cleanup()
-            logger.removeHandler(handler)
 
 
 def argument_parser():
+    """Define the training CLI, including preflight and diagnostic-only modes."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--config', type=Path, required=True, help='Editable YAML settings or an internal run configuration')
     parser.add_argument('--output-root', type=Path, default=None, help='Optional override of config models location')
@@ -373,15 +439,10 @@ def argument_parser():
 
 
 def main():
+    """Run training with the CLI configuration and explicit option overrides."""
     args = argument_parser().parse_args()
     overrides = {key: getattr(args, key) for key in ('epochs', 'batch_size', 'patience', 'seed', 'learning_rate', 'device')}
-    run = train(args.config, args.output_root, args.smoke, args.check_only, overrides)
-    if run is not None and not args.smoke:
-        from .configuration import load_run_config
-        if 'local_root' not in load_run_config(run):
-            from .collect_results import collect_run
-            result = collect_run(run)
-            print(f'Results: {result}')
+    train(args.config, args.output_root, args.smoke, args.check_only, overrides)
 
 
 if __name__ == '__main__':

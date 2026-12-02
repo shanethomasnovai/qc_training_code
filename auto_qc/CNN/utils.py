@@ -1,10 +1,11 @@
 """Run provenance, reproducible RNG and checkpoint helpers."""
-import hashlib
 import importlib.metadata
 import json
 from pathlib import Path
 import random
 import subprocess
+import platform
+import sys
 
 import numpy as np
 import torch
@@ -12,25 +13,9 @@ import torch
 ROOT = Path(__file__).resolve().parents[2]
 
 
-def resolve_config_path(path):
-    """Keep saved queue references working after moving historical configs."""
-    path = Path(path)
-    if not path.exists():
-        try:
-            relative = path.resolve().relative_to(ROOT / 'configs')
-        except ValueError:
-            return path
-        if relative.parts and relative.parts[0] in ('checks', 'reruns'):
-            return ROOT / 'experiments' / 'configs' / relative
-    return path
-
-
-def sha256(path):
-    return hashlib.sha256(resolve_config_path(path).read_bytes()).hexdigest()
-
-
 def read_config(path):
-    with resolve_config_path(path).open(encoding='utf-8') as handle:
+    """Read JSON or YAML settings from a UTF-8 file."""
+    with Path(path).open(encoding='utf-8') as handle:
         content = handle.read()
     try:
         return json.loads(content)
@@ -40,6 +25,7 @@ def read_config(path):
 
 
 def write_json(path, value):
+    """Write finite JSON through a temporary file, replacing the destination."""
     path = Path(path)
     temp = path.with_suffix(path.suffix + '.tmp')
     temp.write_text(json.dumps(value, indent=2, allow_nan=False, ensure_ascii=False) + '\n', encoding='utf-8')
@@ -47,6 +33,11 @@ def write_json(path, value):
 
 
 def seed_everything(seed):
+    """Seed Python, NumPy and PyTorch and request deterministic cuDNN behaviour.
+
+    Repeatability still depends on the software versions, device and operations;
+    this does not promise identical results across different environments.
+    """
     random.seed(seed)
     np.random.seed(seed)
     torch.manual_seed(seed)
@@ -57,15 +48,13 @@ def seed_everything(seed):
 
 
 def state_copy(model):
+    """Clone model parameters and buffers to CPU without retaining gradients."""
     return {name: value.detach().cpu().clone() for name, value in model.state_dict().items()}
 
 
-def fingerprint(model):
-    result = hashlib.sha256()
-    for name, value in model.state_dict().items():
-        result.update(name.encode())
-        result.update(value.detach().cpu().contiguous().numpy().tobytes())
-    return result.hexdigest()
+def states_equal(first, second):
+    """Compare saved model parameters directly."""
+    return first.keys() == second.keys() and all(torch.equal(first[name], second[name]) for name in first)
 
 
 def source_files():
@@ -74,16 +63,24 @@ def source_files():
 
 
 def code_version():
+    """Return the Git revision, Python/platform details and package versions."""
     command = ['git', '-c', f'safe.directory={ROOT.as_posix()}', '-C', str(ROOT)]
     result = subprocess.run(command + ['rev-parse', 'HEAD'], capture_output=True, text=True)
     status = subprocess.run(command + ['status', '--porcelain'], capture_output=True, text=True)
     return {'commit': result.stdout.strip() or 'unknown', 'dirty': bool(status.stdout.strip()),
-            'source_sha256': {str(p.relative_to(ROOT)): sha256(p) for p in source_files()},
+            'python': sys.version.split()[0], 'platform': platform.platform(),
             'dependencies': {name: importlib.metadata.version(name) for name in
-                             ('torch', 'torchvision', 'numpy', 'pandas', 'Pillow', 'openpyxl', 'scikit-learn')}}
+                             ('torch', 'torchvision', 'numpy', 'pandas', 'Pillow', 'openpyxl',
+                              'scikit-learn', 'matplotlib', 'PyYAML')}}
 
 
 def class_weights(frame, specification):
+    """Return five positive class weights, or None when weighting is disabled.
+
+    frame must contain only training rows when estimating inverse frequencies.
+    Explicit weights follow grade order 1-5; an absent training class prevents
+    inverse-frequency estimation.
+    """
     mode = specification['mode']
     if mode == 'none':
         return None
@@ -114,6 +111,12 @@ def run_config_path(run_dir):
 
 
 def load_checkpoint(run_dir, device='cpu'):
+    """Restore a saved model in evaluation mode with its config and checkpoint.
+
+    Build the architecture without external pretrained/source downloads and
+    strictly load its state. Reject architecture/config mismatches; map the
+    restored model to device. No training or output writing occurs here.
+    """
     from .model import make_model
     from .configuration import load_run_config
     run_dir = Path(run_dir)
@@ -121,10 +124,6 @@ def load_checkpoint(run_dir, device='cpu'):
     config = load_run_config(run_dir, saved)
     if saved.get('schema') != 'autoqc_cnn_v1' or saved.get('architecture') != config['model']:
         raise ValueError('Checkpoint architecture/configuration mismatch')
-    snapshot_hash = (hashlib.sha256(saved['dataset_snapshot']).hexdigest()
-                     if 'dataset_snapshot' in saved else sha256(run_dir / 'dataset.xlsx'))
-    if saved['dataset_sha256'] != snapshot_hash:
-        raise ValueError('Checkpoint dataset snapshot mismatch')
     model = make_model(config['model'], config['training']['seed'], load_source=False)
     model.load_state_dict(saved['model_state'], strict=True)
     return model.to(device).eval(), config, saved

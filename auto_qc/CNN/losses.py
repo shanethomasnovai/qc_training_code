@@ -1,4 +1,4 @@
-"""Previously used objectives; explicit reductions and inference-only PAVA."""
+"""Training objectives and inference-only ordinal probability reconstruction."""
 import torch
 from torch.nn import functional as F
 
@@ -6,6 +6,13 @@ PROJECTION = 'inference_only_unweighted_least_squares_descending_pava_v1'
 
 
 def loss_components(outputs, targets, settings, weights=None):
+    """Return differentiable primary, binary and total batch losses.
+
+    outputs is a logit tensor or an ordinal/binary pair; targets must match the
+    configured encoding. Ordinal BCE sums four boundary losses per input.
+    Joint BCE adds binary_loss_weight times BCE for P(grade > 2), using the
+    second ordinal target. Class weights apply only to categorical objectives.
+    """
     name = settings['name']
     logits, binary = outputs if isinstance(outputs, tuple) else (outputs, None)
     if not torch.isfinite(logits).all() or not torch.isfinite(targets).all():
@@ -38,7 +45,12 @@ def loss_components(outputs, targets, settings, weights=None):
 
 
 def isotonic_projection(q):
-    """Our inference adaptation, not specified by the OR-Soft paper. No sorting."""
+    """Project each cumulative-probability row onto descending grade boundaries.
+
+    Merge adjacent violations by unweighted least-squares PAVA, retaining the
+    boundary order. This inference-only adaptation detaches its inputs and is
+    not specified by the OR-Soft paper; it is never used to train the loss.
+    """
     if q.ndim != 2 or q.shape[1] != 4 or not torch.isfinite(q).all() or ((q < 0) | (q > 1)).any():
         raise ValueError('Four finite sigmoid probabilities required')
     rows = []
@@ -55,6 +67,12 @@ def isotonic_projection(q):
 
 
 def grade_probabilities(logits, head):
+    """Convert logits to five valid grade probabilities per input.
+
+    Use softmax for categorical heads. For ordinal heads, difference adjacent
+    cumulative probabilities after inference-only projection when needed.
+    CORAL already imposes their order. No gradients pass through PAVA.
+    """
     if head == 'five_logits':
         p = logits.softmax(1)
     else:
@@ -70,6 +88,7 @@ def grade_probabilities(logits, head):
 
 
 def ordering_diagnostics(q):
+    """Return ordinal boundary-violation counts and projection-change summaries."""
     projected = isotonic_projection(q)
     gaps = (q[:, 1:]-q[:, :-1]).clamp_min(0)
     changed = (q != projected).any(1)
